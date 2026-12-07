@@ -2,12 +2,15 @@
 Numbers are the printed outputs of the team notebooks. If the notebooks export results to ./results/*.csv
 (see the export cell), the app uses those instead, so it follows the notebooks."""
 import os
+import requests
+from datetime import datetime, timezone
+from html import escape
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
 st.set_page_config(page_title="Beyond Goals and Assists", page_icon="⚽", layout="wide")
-BLACK, GREEN, MID, LIME, OFF, GREY, ORANGE = "#0B1410", "#123B2A", "#1E5A40", "#B9F451", "#F4F5F0", "#89978F", "#F2994A"
+BLACK, GREEN, MID, LIME, OFF, GREY, ORANGE = "#101820", "#192A35", "#304754", "#B8F34B", "#F5F7FA", "#A9BAC4", "#FFB45B"
 
 st.markdown(f"""
 <style>
@@ -17,8 +20,13 @@ html, body, [class*="css"] {{ font-family: 'Inter', sans-serif; }}
 #MainMenu, footer, header {{ visibility: hidden; }}
 .block-container {{ padding-top: 1.2rem; max-width: 1250px; }}
 h1, h2, h3 {{ font-family: 'Barlow Condensed', 'Arial Narrow', sans-serif !important; text-transform: uppercase; letter-spacing: .01em; color: {OFF}; }}
-.hero {{ position: relative; padding: 46px 0 26px; border-bottom: 1px solid {MID}; }}
-.hero h1 {{ font-size: clamp(56px, 9vw, 120px); line-height: .9; margin: 0; font-weight: 700; }}
+.hero {{ position: relative; overflow:hidden; padding: 42px 32px; border: 1px solid #426b54; border-radius: 18px; background: linear-gradient(90deg, #10251e 0%, #10251ee8 48%, #10251e30 100%), repeating-linear-gradient(90deg,#23563b 0px,#23563b 75px,#2b6546 75px,#2b6546 150px); }}
+.hero:after {{ content:''; position:absolute; right:-60px; top:12%; width:38%; height:76%; border:2px solid #ffffff44; border-radius:4px; pointer-events:none; }}
+.hero h1, .hero p, .hero .kicker {{ position:relative; z-index:1; }}
+.kpi {{ background:#192a35; border-radius:8px; min-height:80px; padding:14px !important; }}
+[data-testid="stSidebar"] {{ background:#14212a; }}
+[data-testid="stMetric"] {{ background:#192a35; padding:14px; border-radius:10px; }}
+.hero h1 {{ font-size: clamp(46px, 7vw, 96px); line-height: .9; margin: 0; font-weight: 700; }}
 .hero p {{ color: {GREY}; max-width: 56ch; font-size: 18px; margin: 16px 0 0; }}
 .kicker {{ font: 600 12px 'Inter'; letter-spacing: .2em; text-transform: uppercase; color: {LIME}; }}
 .kpi {{ border-left: 3px solid {LIME}; padding: 4px 0 4px 14px; }}
@@ -89,7 +97,7 @@ HID = load("hidden.csv", pd.DataFrame([("Ivana Andrés", "Spain W", "Defender", 
                                       columns=["Player", "Team", "Role", "Minutes", "Credit per 90", "Vs role median"]))
 
 # ------------------------------------------------------------------ hero
-st.markdown("""<div class="hero"><div class="kicker">Team 5 · QST843 · StatsBomb Open Data</div>
+st.markdown("""<div class="hero"><div class="kicker">⚽ FOOTBALL INTELLIGENCE / TEAM 5 · QST843</div>
 <h1>Beyond goals<br>and assists</h1>
 <p>What passing, carrying and pressing say about player contribution, and what predicts a possession ending in a shot.</p></div>""", unsafe_allow_html=True)
 st.write("")
@@ -98,10 +106,92 @@ for c, (n, l) in zip(k, [("13,683,580", "events"), ("3,926", "matches"), ("9,306
     c.markdown(f'<div class="kpi"><b>{n}</b><span>{l}</span></div>', unsafe_allow_html=True)
 st.write("")
 
-tab1, tab2, tab3 = st.tabs(["EDA", "Model lab", "Players"])
+page = st.radio("Explore the platform", ["Match centre", "Tactical analysis", "Model lab", "Player scouting"], index=1, horizontal=True, label_visibility="collapsed")
+
+
+# ------------------------------------------------------------------ MATCH CENTRE
+@st.cache_data(ttl=300, show_spinner=False)
+def football_data(endpoint, params, _key):
+    response = requests.get("https://v3.football.api-sports.io/" + endpoint,
+                            headers={"x-apisports-key": _key}, params=params, timeout=12)
+    response.raise_for_status()
+    payload = response.json()
+    if payload.get("errors"):
+        raise ValueError("The provider returned an error. Check API access and daily quota.")
+    return payload.get("response", []), datetime.now(timezone.utc).strftime("%H:%M UTC")
+
+
+def match_centre():
+    st.markdown('<div class="kicker">MATCHDAY / LIVE FEED</div>', unsafe_allow_html=True)
+    st.header("The match centre")
+    st.caption("Live provider data is separate from historical StatsBomb research. No live model predictions are generated.")
+    try:
+        key = st.secrets.get("FOOTBALL_API_KEY", "")
+    except FileNotFoundError:
+        key = ""
+    key = key or os.getenv("FOOTBALL_API_KEY", "")
+    if not key:
+        st.info("Live feed is not connected yet. Add FOOTBALL_API_KEY in Streamlit secrets to activate it. Historical analysis is available in the other sections.")
+        return
+    auto = st.checkbox("Auto-refresh every 5 minutes", value=False)
+    st.caption("Free plan: 100 requests/day across the app. Auto-refresh is optional; match statistics use additional requests.")
+
+    @st.fragment(run_every="5m" if auto else None)
+    def feed():
+        if st.button("Refresh match list"):
+            # Cached requests protect the shared daily quota.
+            st.toast("Checking feed (5-minute cache).")
+        try:
+            games, updated = football_data("fixtures", {"live": "all"}, key)
+        except (requests.RequestException, ValueError):
+            st.warning("Live feed unavailable. Check the API key, plan coverage or daily quota.")
+            return
+        st.caption("Last fetched: " + updated + " · API-Football · Provider coverage and delays may vary")
+        if not games:
+            st.info("No live matches returned right now. Check again later or browse historical analysis.")
+            return
+        leagues = sorted({g["league"]["name"] + " · " + g["league"]["country"] for g in games})
+        league = st.selectbox("Competition", ["All competitions"] + leagues)
+        filtered = [g for g in games if league == "All competitions" or g["league"]["name"] + " · " + g["league"]["country"] == league]
+        by_id = {g["fixture"]["id"]: g for g in filtered}
+        chosen = st.selectbox("Select a match", list(by_id), format_func=lambda i: by_id[i]["teams"]["home"]["name"] + " vs " + by_id[i]["teams"]["away"]["name"])
+        g = by_id[chosen]
+        h, a = g["teams"]["home"], g["teams"]["away"]
+        status = g["fixture"]["status"]
+        cols = st.columns([1, 2, 1])
+        for col, team in [(cols[0], h), (cols[2], a)]:
+            with col:
+                if team.get("logo"):
+                    st.image(team["logo"], width=72)
+                st.subheader(team["name"])
+        with cols[1]:
+            home, away = g["goals"]["home"], g["goals"]["away"]
+            st.markdown(f'<div style="text-align:center;background:#192a35;border-radius:12px;padding:18px"><div class="kicker">{escape(str(status.get("long", "")))} · {escape(str(status.get("elapsed") or "–"))} min</div><div class="big">{home if home is not None else "–"} : {away if away is not None else "–"}</div></div>', unsafe_allow_html=True)
+        if st.checkbox("Show match statistics", key="show_live_stats"):
+            try:
+                stats, stat_time = football_data("fixtures/statistics", {"fixture": chosen}, key)
+            except (requests.RequestException, ValueError):
+                st.warning("Statistics unavailable from the provider.")
+                return
+            st.caption("Statistics fetched: " + stat_time)
+            lookup = {item["team"]["id"]: {v["type"]: v["value"] for v in item["statistics"]} for item in stats}
+            if not lookup:
+                st.info("Statistics are not available for this match yet.")
+                return
+            fields = ["Ball Possession", "Total Shots", "Shots on Goal", "Total passes", "Passes accurate", "Corner Kicks", "expected_goals"]
+            def val(team, field):
+                v = lookup.get(team["id"], {}).get(field)
+                return "—" if v is None else str(v)
+            rows = [{"Statistic": f, "Home": val(h,f), "Away": val(a,f)} for f in fields]
+            table(pd.DataFrame(rows))
+    feed()
+    st.caption("Live data supplied by API-Football (API-Sports).")
+
+if page == "Match centre":
+    match_centre()
 
 # ------------------------------------------------------------------ EDA
-with tab1:
+if page == "Tactical analysis":
     st.markdown('<div class="kicker">EDA 1 · Position profiles</div>', unsafe_allow_html=True)
     st.header("Roles shape what players do")
     c1, c2 = st.columns([1.7, 1])
@@ -144,7 +234,8 @@ with tab1:
     f.update_layout(height=520, **{k: v for k, v in LAYOUT.items() if k not in ("xaxis", "yaxis")}, xaxis_visible=False, yaxis_visible=False)
     f.update_xaxes(range=[-2, 122], visible=False); f.update_yaxes(range=[-2, 82], visible=False, scaleanchor="x")
     a, b = st.columns([2, 1])
-    show(f)
+    with a:
+        show(f)
     b.markdown('<div class="big">30,643</div><div class="cap">actions start in the busiest cell: x 0-10, y 40-50, next to the own goal</div>', unsafe_allow_html=True)
     b.markdown('<div class="note" style="margin-top:14px">The 15 busiest of 96 ten-by-ten cells. Attack runs left to right. Cells near the opponent\'s goal are paler partly by design: a 10-unit gain needs room.</div>', unsafe_allow_html=True)
 
@@ -164,7 +255,7 @@ with tab1:
     st.markdown('<div class="note">Entry = start x below 80, end x 80 or more. 243,769 entries by pass, 116,020 by carry. Messi is the only player in the top ten who enters more by carrying.</div>', unsafe_allow_html=True)
 
 # ------------------------------------------------------------------ MODEL LAB
-with tab2:
+if page == "Model lab":
     st.markdown('<div class="kicker">Machine learning</div>', unsafe_allow_html=True)
     st.header("Which possessions end in a shot?")
     c1, c2 = st.columns([1, 2])
@@ -183,7 +274,7 @@ with tab2:
     st.header("Reaching the box matters most")
     models = [c for c in IMP.columns if c != "feature"]
     pick = st.multiselect("Models", models, default=[m for m in ["Gradient boosting", "Random forest"] if m in models])
-    top = st.slider("Features shown", 5, min(15, len(IMP)), 8)
+    top = st.slider("Features shown", 1, min(15, len(IMP)), min(8, len(IMP))) if len(IMP) > 1 else len(IMP)
     base = IMP.sort_values(pick[0] if pick else models[0], ascending=False).head(top).iloc[::-1]
     f = go.Figure([go.Bar(name=m, y=base.feature, x=base[m], orientation="h", marker_color=c) for m, c in zip(pick, [LIME, GREY, ORANGE])])
     f.update_layout(barmode="group", xaxis_title="AUC lost when the feature is shuffled"); show(fig_(f, 480))
@@ -209,7 +300,7 @@ with tab2:
     x[2].markdown('<div class="panel"><b>xG regressor</b><br>R² 0.144, rank correlation with P(shot) 0.691, 60% top-10% overlap</div>', unsafe_allow_html=True)
 
 # ------------------------------------------------------------------ PLAYERS
-with tab3:
+if page == "Player scouting":
     st.markdown('<div class="kicker">From model to players</div>', unsafe_allow_html=True)
     st.header("Dangerous possessions without the goals")
     st.markdown('<div class="note">Each player gets the GBT\'s shot probability for every possession they touch, per 90 minutes, compared with their position\'s median. All players shown have zero goals and zero assists. Training-match possessions were scored by a model that saw them, so read this as a ranking, not exact chances.</div>', unsafe_allow_html=True)
